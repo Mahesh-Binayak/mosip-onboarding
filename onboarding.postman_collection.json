@@ -2893,6 +2893,11 @@
                 "key": "Authorization",
                 "value": "{{authorizationToken}}",
                 "type": "text"
+              },
+              {
+                "key": "X-Onboarder-Identity",
+                "value": "partner:AUTH_PARTNER",
+                "type": "text"
               }
             ],
             "body": {
@@ -3405,7 +3410,48 @@
       "script": {
         "type": "text/javascript",
         "exec": [
-          ""
+          "// Identity guard - a request opts in with the header  X-Onboarder-Identity: partner:<ROLE>  (stripped",
+          "// here, never sent). It must then run as the partner user in {{authtoken}} and that token must hold <ROLE>.",
+          "// authenticate-as-cert-manager (mosip-deployment-client) leaves an Authorization cookie in newman's cookie",
+          "// jar. It is replayed on every later call to the host next to the request's own Authorization cookie, and",
+          "// PMS evaluates it instead of the partner's (KER-ATH-403 on create-oidc-client). The jar cookie is parked",
+          "// for this one request only and put back by the collection-level test script.",
+          "var identityMarker = pm.request.headers.get('X-Onboarder-Identity');",
+          "if (identityMarker) {",
+          "    pm.request.headers.remove('X-Onboarder-Identity');",
+          "    if (pm.environment.get('mosip-id') != 'false') {",
+          "        var requiredRole = identityMarker.split(':')[1];",
+          "        var expectedClient = pm.environment.get('module-clientid');",
+          "        var tokenClaims;",
+          "        try {",
+          "            var b64 = pm.environment.get('authtoken').split('.')[1].replace(/-/g, '+').replace(/_/g, '/');",
+          "            tokenClaims = JSON.parse(atob(b64 + '='.repeat((4 - b64.length % 4) % 4)));",
+          "        } catch (e) {",
+          "            throw new Error(pm.info.requestName + ': authtoken is missing or not a JWT - the partner login must run first');",
+          "        }",
+          "        var tokenRoles = (tokenClaims.realm_access && tokenClaims.realm_access.roles) || [];",
+          "        if ((expectedClient && tokenClaims.azp !== expectedClient) || tokenRoles.indexOf(requiredRole) < 0) {",
+          "            throw new Error(pm.info.requestName + ' must run as client ' + expectedClient + ' with role ' + requiredRole +",
+          "                ', but authtoken is client ' + tokenClaims.azp + ', user ' + tokenClaims.preferred_username +",
+          "                ', roles [' + tokenRoles.filter(function (r) { return r === r.toUpperCase(); }) + ']');",
+          "        }",
+          "        console.log(pm.info.requestName + ': running as ' + tokenClaims.preferred_username + ' (client ' + tokenClaims.azp + ')');",
+          "        var identityUrl = pm.variables.replaceIn(pm.request.url.toString());",
+          "        var identityJar = pm.cookies.jar();",
+          "        identityJar.getAll(identityUrl, function (err, cookies) {",
+          "            if (err) { throw err; }",
+          "            var parked = (cookies || []).filter(function (c) { return c.name === 'Authorization'; })[0];",
+          "            if (parked) {",
+          "                identityJar.unset(identityUrl, 'Authorization', function (unsetErr) {",
+          "                    if (unsetErr) { throw unsetErr; }",
+          "                    pm.variables.set('identity-jar-restore', JSON.stringify({ url: identityUrl, cookie: {",
+          "                        name: parked.name, value: parked.value, path: parked.path, httpOnly: parked.httpOnly,",
+          "                        secure: parked.secure, expires: parked.expires, maxAge: parked.maxAge } }));",
+          "                });",
+          "            }",
+          "        });",
+          "    }",
+          "}"
         ]
       }
     },
@@ -3414,7 +3460,14 @@
       "script": {
         "type": "text/javascript",
         "exec": [
-          ""
+          "// Puts back the Authorization cookie parked by the identity guard (collection-level pre-request script),",
+          "// so requests that rely on the cookie jar (keymanager / IDA calls) still find it.",
+          "var parkedJson = pm.variables.get('identity-jar-restore');",
+          "if (parkedJson) {",
+          "    var parked = JSON.parse(parkedJson);",
+          "    if (parked.cookie.expires) { parked.cookie.expires = new Date(parked.cookie.expires); }",
+          "    pm.cookies.jar().set(parked.url, parked.cookie, function (err) { if (err) { throw err; } });",
+          "}"
         ]
       }
     }
